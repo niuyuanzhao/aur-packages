@@ -84,14 +84,32 @@ strip_ver() {
   printf '%s\n' "$1" | sed -E 's/(>=|<=|=|>|<).*//'
 }
 
-# Install makedepends (must all be satisfiable from official repos for standalone CI)
-if [ "${#MAKEDEPS[@]}" -gt 0 ]; then
-  CLEAN_MAKEDEPS=()
-  for d in "${MAKEDEPS[@]}"; do
-    CLEAN_MAKEDEPS+=("$(strip_ver "$d")")
-  done
-  echo "=== [$PKG] 3. Installing makedepends: ${CLEAN_MAKEDEPS[*]} ==="
-  pacman -S --needed --noconfirm "${CLEAN_MAKEDEPS[@]}"
+# Separate official-repo runtime depends from AUR-only runtime depends
+ALL_DEPS_IN_REPO=true
+CLEAN_RUNDEPS=()
+REPO_RUNDEPS=()
+for d in "${RUNDEPS[@]}"; do
+  base_dep="$(strip_ver "$d")"
+  CLEAN_RUNDEPS+=("$base_dep")
+  if pacman -Si "$base_dep" >/dev/null 2>&1 || pacman -S --print "$base_dep" >/dev/null 2>&1; then
+    REPO_RUNDEPS+=("$base_dep")
+  else
+    echo "Note: runtime dep '$base_dep' is not in official repos (AUR dependency)"
+    ALL_DEPS_IN_REPO=false
+  fi
+done
+
+# Install makedepends and official-repo runtime depends before makepkg (matching makepkg -s)
+BUILD_INSTALL=()
+for d in "${MAKEDEPS[@]}"; do
+  BUILD_INSTALL+=("$(strip_ver "$d")")
+done
+for d in "${REPO_RUNDEPS[@]}"; do
+  BUILD_INSTALL+=("$d")
+done
+if [ "${#BUILD_INSTALL[@]}" -gt 0 ]; then
+  echo "=== [$PKG] 3. Installing build & official runtime deps: ${BUILD_INSTALL[*]} ==="
+  pacman -S --needed --noconfirm "${BUILD_INSTALL[@]}"
 fi
 
 if command -v namcap >/dev/null 2>&1; then
@@ -129,27 +147,9 @@ if command -v namcap >/dev/null 2>&1; then
   done
 fi
 
-# Check whether every runtime dep is satisfiable from official sync repos
-ALL_DEPS_IN_REPO=true
-CLEAN_RUNDEPS=()
-for d in "${RUNDEPS[@]}"; do
-  base_dep="$(strip_ver "$d")"
-  CLEAN_RUNDEPS+=("$base_dep")
-  if ! pacman -Si "$base_dep" >/dev/null 2>&1 && ! pacman -Ssq "^${base_dep}$" >/dev/null 2>&1; then
-    # Also check providers in sync DB
-    if ! pacman -S --print "$base_dep" >/dev/null 2>&1; then
-      echo "Note: runtime dep '$base_dep' is not in official repos (AUR dependency)"
-      ALL_DEPS_IN_REPO=false
-    fi
-  fi
-done
-
 SMOKE_NOTE=""
 if [ "$ALL_DEPS_IN_REPO" = true ]; then
   echo "=== [$PKG] 7. Full install & Python import / ldd smoke test ==="
-  if [ "${#CLEAN_RUNDEPS[@]}" -gt 0 ]; then
-    pacman -S --needed --noconfirm "${CLEAN_RUNDEPS[@]}"
-  fi
   pacman -U --noconfirm "${MAIN_PKGS[@]}"
 
   # Discover installed top-level Python modules from pacman file list
