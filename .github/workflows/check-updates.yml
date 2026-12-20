@@ -126,7 +126,7 @@ jobs:
           - Regenerated \`.SRCINFO\`
           - Built and smoke-tested in \`quay.io/archlinux/archlinux:latest\`
 
-          Merging to \`main\` will trigger AUR publication (once \`AUR_SSH_PRIVATE_KEY\` secret is configured).
+          After merging to \`main\`, publish locally with \`bash scripts/publish-aur.sh ${PKG}\`.
           EOF
               if ! gh pr create \
                 --base main \
