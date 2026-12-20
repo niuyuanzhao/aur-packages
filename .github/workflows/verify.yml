@@ -1,0 +1,228 @@
+name: Verify AUR Packages
+
+on:
+  schedule:
+    # Weekly rolling-Arch rebuild test (Mondays 11:00 UTC)
+    - cron: '0 11 * * 1'
+  workflow_dispatch:
+    inputs:
+      package:
+        description: 'Optional single package name under packages/; empty builds all'
+        required: false
+        default: ''
+        type: string
+  push:
+    branches:
+      - main
+    paths:
+      - 'packages/**'
+      - 'scripts/verify.sh'
+      - 'nvchecker.toml'
+      - '.github/workflows/verify.yml'
+  pull_request:
+    paths:
+      - 'packages/**'
+      - 'scripts/verify.sh'
+      - 'nvchecker.toml'
+      - '.github/workflows/verify.yml'
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    name: Discover Packages & Check Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      packages: ${{ steps.scope.outputs.packages }}
+      scoped: ${{ steps.scope.outputs.scoped }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+
+      - name: Validate nvchecker.toml covers every package
+        run: |
+          python3 -I - <<'PY'
+          import sys, tomllib
+          from pathlib import Path
+
+          cfg = tomllib.loads(Path("nvchecker.toml").read_text(encoding="utf-8"))
+          tracked = {k for k in cfg if k != "__config__"}
+          on_disk = {p.name for p in Path("packages").iterdir() if p.is_dir() and (p / "PKGBUILD").is_file()}
+          missing = sorted(on_disk - tracked)
+          extra = sorted(tracked - on_disk)
+          if missing:
+              sys.exit(f"Packages missing from nvchecker.toml: {missing}")
+          if extra:
+              sys.exit(f"Entries in nvchecker.toml not under packages/: {extra}")
+          print(f"OK: {len(on_disk)} packages match nvchecker.toml")
+          PY
+
+      - name: Determine package matrix
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PKG: ${{ inputs.package }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+
+          all_pkgs = sorted(
+              p.name for p in Path("packages").iterdir()
+              if p.is_dir() and (p / "PKGBUILD").is_file()
+          )
+          event = os.environ["EVENT_NAME"]
+          inp = os.environ.get("INPUT_PKG", "").strip()
+          scoped = False
+          selected = all_pkgs
+
+          if event == "workflow_dispatch" and inp:
+              if inp not in all_pkgs:
+                  raise SystemExit(f"Unknown package: {inp}")
+              selected = [inp]
+              scoped = True
+          elif event == "pull_request" and os.environ.get("PR_BASE_SHA") and os.environ.get("PR_HEAD_SHA"):
+              changed = subprocess.check_output(
+                  ["git", "diff", "--name-only", os.environ["PR_BASE_SHA"], os.environ["PR_HEAD_SHA"]],
+                  text=True,
+              ).splitlines()
+              if changed and all(f.startswith("packages/") for f in changed):
+                  touched = sorted({f.split("/", 2)[1] for f in changed if len(f.split("/", 2)) >= 2})
+                  touched = [p for p in touched if p in all_pkgs]
+                  if touched:
+                      selected = touched
+                      scoped = True
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"packages={json.dumps(selected)}\n")
+              fh.write(f"scoped={'true' if scoped else 'false'}\n")
+          print("Selected packages:", selected)
+          PY
+
+  build:
+    name: Build & Test (${{ matrix.package }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    needs: discover
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJson(needs.discover.outputs.packages) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Build and verify inside Arch Linux container
+        env:
+          PKG: ${{ matrix.package }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/verify-out
+          docker run --rm \
+            -e PKG="$PKG" \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v /tmp/verify-out:/out \
+            quay.io/archlinux/archlinux:latest bash -euc '
+              set -o pipefail
+              pacman-key --init
+              pacman-key --populate archlinux
+              pacman -Syu --noconfirm base-devel namcap desktop-file-utils python
+              bash /repo/scripts/verify.sh "$PKG" /out/report.md
+            '
+
+      - name: Publish job summary
+        if: always()
+        run: |
+          if [ -f /tmp/verify-out/report.md ]; then
+            {
+              echo "| Package | Version | Result | Notes |"
+              echo "| --- | --- | --- | --- |"
+              cat /tmp/verify-out/report.md
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload package report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-${{ matrix.package }}
+          path: /tmp/verify-out/report.md
+          if-no-files-found: ignore
+          retention-days: 7
+
+  report-issue:
+    name: Update Build Failure Issue
+    runs-on: ubuntu-latest
+    needs: [discover, build]
+    if: >-
+      always() &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    permissions:
+      issues: write
+    steps:
+      - name: Download reports
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: /tmp/all-reports
+          pattern: report-*
+
+      - name: Open, update, or close CI issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          DISCOVER_RESULT: ${{ needs.discover.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          LABEL="build-failure"
+          gh label create "$LABEL" \
+            --description "Arch Linux rolling build or smoke test failed" \
+            --color "d93f0b" --force >/dev/null
+
+          EXISTING=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number // empty')
+
+          if [ "$DISCOVER_RESULT" = "success" ] && [ "$BUILD_RESULT" = "success" ]; then
+            if [ -n "$EXISTING" ]; then
+              gh issue comment "$EXISTING" --body "AUR package verification passed again on \`${COMMIT_SHA:0:7}\` (${EVENT_NAME}). Closing automatically. Run: ${RUN_URL}"
+              gh issue close "$EXISTING" --reason completed
+            fi
+            exit 0
+          fi
+
+          {
+            printf 'AUR package verification failed (`%s`, commit `%s`).\n\n' "$EVENT_NAME" "${COMMIT_SHA:0:7}"
+            printf -- '- **discover**: `%s`\n' "$DISCOVER_RESULT"
+            printf -- '- **build**: `%s`\n' "$BUILD_RESULT"
+            printf -- '- **Workflow run**: %s\n\n' "$RUN_URL"
+            printf '| Package | Version | Result | Notes |\n| --- | --- | --- | --- |\n'
+            find /tmp/all-reports -type f -name 'report.md' 2>/dev/null | sort | xargs -r cat
+          } > /tmp/issue-body.md
+
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --body-file /tmp/issue-body.md
+            gh issue comment "$EXISTING" --body "Still failing in ${RUN_URL}."
+          else
+            gh issue create \
+              --title "AUR package build failure on rolling Arch Linux" \
+              --label "$LABEL" \
+              --body-file /tmp/issue-body.md
+          fi

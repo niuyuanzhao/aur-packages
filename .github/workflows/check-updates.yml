@@ -1,0 +1,187 @@
+name: Check Upstream Updates
+
+on:
+  schedule:
+    # Daily upstream & AUR drift check at 10:00 UTC
+    - cron: '0 10 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: check-updates
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  check-and-bump:
+    name: Check Upstream Releases & Live AUR
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check upstream versions and live AUR RPC
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -I scripts/check-updates.py \
+            --json-out /tmp/updates.json \
+            --md-out /tmp/updates.md
+          cat /tmp/updates.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Auto-bump outdated packages and open PRs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mapfile -t UPDATES < <(
+            python3 -I - <<'PY'
+          import json
+          with open("/tmp/updates.json", encoding="utf-8") as fh:
+              data = json.load(fh)
+          for u in data["updates"]:
+              print(f"{u['package']}\t{u['current']}\t{u['upstream']}")
+          PY
+          )
+
+          if [ "${#UPDATES[@]}" -eq 0 ]; then
+            echo "All packages match upstream."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          gh label create "upstream-update" \
+            --description "Upstream release detected for a tracked AUR package" \
+            --color "0e8a16" --force >/dev/null
+
+          for row in "${UPDATES[@]}"; do
+            IFS=$'\t' read -r PKG CUR NEW <<< "$row"
+            BRANCH="bump/${PKG}-${NEW}"
+            echo "=== Processing update: $PKG $CUR -> $NEW ==="
+
+            git checkout -B "$BRANCH" origin/main
+
+            if ! python3 -I scripts/bump-package.py "$PKG" "$NEW"; then
+              echo "Auto-bump script failed for $PKG -> $NEW; opening issue"
+              gh issue create \
+                --title "Upstream update: ${PKG} ${CUR} -> ${NEW} (manual bump needed)" \
+                --label "upstream-update" \
+                --body "Upstream release \`${NEW}\` detected for \`${PKG}\` (current: \`${CUR}\`), but automatic PKGBUILD update failed. See ${RUN_URL}." || true
+              git checkout -- .
+              continue
+            fi
+
+            # Regenerate .SRCINFO and build-verify inside Arch container
+            BUILD_OK=true
+            if ! docker run --rm \
+              -e PKG="$PKG" \
+              -v "$GITHUB_WORKSPACE:/repo" \
+              quay.io/archlinux/archlinux:latest bash -euc '
+                set -o pipefail
+                pacman-key --init
+                pacman-key --populate archlinux
+                pacman -Syu --noconfirm base-devel namcap desktop-file-utils python
+                useradd -m -s /bin/bash builder
+                cp -a "/repo/packages/$PKG" /tmp/srcinfo-work
+                chown -R builder:builder /tmp/srcinfo-work
+                su - builder -c "cd /tmp/srcinfo-work && makepkg --printsrcinfo" > "/repo/packages/$PKG/.SRCINFO"
+                bash /repo/scripts/verify.sh "$PKG"
+              '; then
+              BUILD_OK=false
+            fi
+
+            if [ "$BUILD_OK" = false ]; then
+              echo "Build verification failed for $PKG $NEW; opening issue instead of PR"
+              gh issue create \
+                --title "Upstream update: ${PKG} ${CUR} -> ${NEW} (build failed)" \
+                --label "upstream-update" \
+                --body "Upstream release \`${NEW}\` detected for \`${PKG}\` (current: \`${CUR}\`), but Arch container build/smoke verification failed. See ${RUN_URL}." || true
+              git checkout -- .
+              continue
+            fi
+
+            git add "packages/${PKG}/PKGBUILD" "packages/${PKG}/.SRCINFO"
+            if git diff --cached --quiet; then
+              continue
+            fi
+            git commit -m "chore(${PKG}): bump to ${NEW}-1"
+            git push --force-with-lease origin "$BRANCH"
+
+            EXISTING_PR=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+            if [ -z "$EXISTING_PR" ]; then
+              cat > /tmp/pr-body.md <<EOF
+          Automated upstream update from \`${CUR}\` to \`${NEW}\`.
+
+          - Updated \`PKGBUILD\` source & \`sha256sums\`
+          - Regenerated \`.SRCINFO\`
+          - Built and smoke-tested in \`quay.io/archlinux/archlinux:latest\`
+
+          Merging to \`main\` will trigger AUR publication (once \`AUR_SSH_PRIVATE_KEY\` secret is configured).
+          EOF
+              if ! gh pr create \
+                --base main \
+                --head "$BRANCH" \
+                --title "Update ${PKG} to ${NEW}-1" \
+                --label "upstream-update" \
+                --body-file /tmp/pr-body.md; then
+                echo "PR creation blocked by repo policy; opening tracking issue for branch $BRANCH"
+                gh issue create \
+                  --title "Upstream update ready: ${PKG} ${CUR} -> ${NEW}" \
+                  --label "upstream-update" \
+                  --body "Verified bump pushed to branch \`${BRANCH}\`, but Actions is not allowed to open PRs yet. Merge \`${BRANCH}\` manually or enable 'Allow GitHub Actions to create and approve pull requests'." || true
+              fi
+            fi
+          done
+
+      - name: Report AUR drift or out-of-date flags
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          HAS_ALERTS=$(
+            python3 -I - <<'PY'
+          import json
+          with open("/tmp/updates.json", encoding="utf-8") as fh:
+              d = json.load(fh)
+          print("true" if (d["aur_drifts"] or d["aur_out_of_date"]) else "false")
+          PY
+          )
+          LABEL="aur-drift"
+          gh label create "$LABEL" \
+            --description "Live AUR differs from GitHub main or was flagged out-of-date" \
+            --color "fbca04" --force >/dev/null
+          EXISTING=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number // empty')
+
+          if [ "$HAS_ALERTS" = "false" ]; then
+            if [ -n "$EXISTING" ]; then
+              gh issue comment "$EXISTING" --body "All tracked packages are now in sync with live AUR and none are flagged out-of-date. Closing. (${RUN_URL})"
+              gh issue close "$EXISTING" --reason completed
+            fi
+            exit 0
+          fi
+
+          {
+            printf 'Live AUR drift or out-of-date flag detected (%s).\n\n' "$RUN_URL"
+            cat /tmp/updates.md
+          } > /tmp/drift-body.md
+
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --body-file /tmp/drift-body.md
+          else
+            gh issue create \
+              --title "AUR drift or out-of-date flag detected" \
+              --label "$LABEL" \
+              --body-file /tmp/drift-body.md
+          fi

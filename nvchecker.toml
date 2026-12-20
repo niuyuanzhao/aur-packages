@@ -1,0 +1,33 @@
+[__config__]
+oldver = ".nvchecker-old.json"
+newver = ".nvchecker-new.json"
+
+[python-csiread]
+source = "pypi"
+pypi = "csiread"
+
+[python-kthread]
+source = "pypi"
+pypi = "kthread"
+
+[python-matchering]
+source = "pypi"
+pypi = "matchering"
+
+[python-onnx2pytorch]
+source = "pypi"
+pypi = "onnx2pytorch"
+
+[python-samplerate]
+source = "pypi"
+pypi = "samplerate"
+
+[python-spafe]
+source = "pypi"
+pypi = "spafe"
+
+[ultimatevocalremovergui]
+source = "github"
+github = "Anjok07/ultimatevocalremovergui"
+use_latest_release = true
+prefix = "v"

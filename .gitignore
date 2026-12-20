@@ -1,0 +1,11 @@
+*.pkg.tar.*
+*.tar.gz
+*.tar.xz
+*.tar.zst
+*.zip
+src/
+pkg/
+__pycache__/
+.nvchecker-old.json
+.nvchecker-new.json
+.DS_Store

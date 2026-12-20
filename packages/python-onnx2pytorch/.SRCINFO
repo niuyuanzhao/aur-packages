@@ -1,0 +1,19 @@
+pkgbase = python-onnx2pytorch
+	pkgdesc = Library to transform onnx model to pytorch.
+	pkgver = 0.6.0
+	pkgrel = 1
+	url = https://github.com/ToriML/onnx2pytorch
+	arch = any
+	license = Apache-2.0
+	makedepends = python-build
+	makedepends = python-installer
+	makedepends = python-wheel
+	makedepends = python-setuptools
+	depends = python
+	depends = python-pytorch
+	depends = python-onnx
+	depends = python-torchvision
+	source = https://files.pythonhosted.org/packages/6f/eb/a9bdc5d5f74c716c687fd66db2fa1e9095385405f1134f80eb903e9b8a9c/onnx2pytorch-0.6.0.tar.gz
+	sha256sums = b38762a1426944e1273e808a361011358895dbe7cbd87f2d762e0f058e98afa8
+
+pkgname = python-onnx2pytorch
